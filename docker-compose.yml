@@ -1,0 +1,166 @@
+version: '3.8'
+
+networks:
+  cis-public-network:
+    driver: bridge
+  cis-backend-network:
+    internal: true
+
+volumes:
+  auth_pgdata:
+  items_pgdata:
+  mongo_data:
+  rabbitmq_data:
+
+services:
+  gateway:
+    image: nginx:1.25-alpine
+    container_name: cis-gateway
+    restart: always
+    ports:
+      - "80:80"
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - cis-public-network
+      - cis-backend-network
+    depends_on:
+      - auth-service
+      - items-service
+      - knowledge-base-service
+
+  auth-service:
+    build:
+      context: ./services/auth
+      dockerfile: Dockerfile
+    container_name: cis-auth-service
+    restart: always
+    environment:
+      DATABASE_URL: postgresql://cis_auth_user:auth_secret@auth-db:5432/cis_auth_db
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-khnure_secret_2026}
+      JWT_ALGORITHM: HS256
+    networks:
+      - cis-backend-network
+    depends_on:
+      auth-db:
+        condition: service_healthy
+
+  items-service:
+    build:
+      context: ./services/items
+      dockerfile: Dockerfile
+    container_name: cis-items-service
+    restart: always
+    environment:
+      DATABASE_URL: postgresql://cis_items_user:items_secret@items-db:5432/cis_items_db
+      RABBITMQ_URL: amqp://cis_rabbit:rabbit_secret@message-broker:5672/
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-khnure_secret_2026}
+    networks:
+      - cis-backend-network
+    depends_on:
+      items-db:
+        condition: service_healthy
+      message-broker:
+        condition: service_healthy
+
+  knowledge-base-service:
+    build:
+      context: ./services/knowledge_base
+      dockerfile: Dockerfile
+    container_name: cis-knowledge-base-service
+    restart: always
+    environment:
+      MONGO_URI: mongodb://cis_mongo:mongo_secret@kb-database:27017/cis_knowledge_base?authSource=admin
+    networks:
+      - cis-backend-network
+    depends_on:
+      kb-database:
+        condition: service_healthy
+
+  verification-worker:
+    build:
+      context: ./services/verification_worker
+      dockerfile: Dockerfile
+    container_name: cis-verification-worker
+    restart: always
+    environment:
+      RABBITMQ_URL: amqp://cis_rabbit:rabbit_secret@message-broker:5672/
+      KB_SERVICE_URL: http://knowledge-base-service:8000
+    networks:
+      - cis-backend-network
+    depends_on:
+      message-broker:
+        condition: service_healthy
+      knowledge-base-service:
+        condition: service_healthy
+
+  message-broker:
+    image: rabbitmq:3.12-management-alpine
+    container_name: cis-message-broker
+    restart: always
+    environment:
+      RABBITMQ_DEFAULT_USER: cis_rabbit
+      RABBITMQ_DEFAULT_PASS: rabbit_secret
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - cis-backend-network
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  auth-db:
+    image: postgres:15-alpine
+    container_name: cis-auth-db
+    restart: always
+    environment:
+      POSTGRES_USER: cis_auth_user
+      POSTGRES_PASSWORD: auth_secret
+      POSTGRES_DB: cis_auth_db
+    volumes:
+      - auth_pgdata:/var/lib/postgresql/data
+    networks:
+      - cis-backend-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cis_auth_user -d cis_auth_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  items-db:
+    image: postgres:15-alpine
+    container_name: cis-items-db
+    restart: always
+    environment:
+      POSTGRES_USER: cis_items_user
+      POSTGRES_PASSWORD: items_secret
+      POSTGRES_DB: cis_items_db
+    volumes:
+      - items_pgdata:/var/lib/postgresql/data
+    networks:
+      - cis-backend-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cis_items_user -d cis_items_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  kb-database:
+    image: mongo:6.0
+    container_name: cis-kb-database
+    restart: always
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: cis_mongo
+      MONGO_INITDB_ROOT_PASSWORD: mongo_secret
+      MONGO_INITDB_DATABASE: cis_knowledge_base
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - cis-backend-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
